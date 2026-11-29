@@ -86,6 +86,24 @@ trait SymbStateRewriter extends StackableContext with MessageStorage with Recove
   def exprCache: ExprCache
 
   /**
+   * Push a call-local memo for ground subexpressions shared across the unrolled copies of one quantifier expansion.
+   * @param boundVar
+   *   the bound variable of the quantifier being expanded
+   */
+  def pushQuantMemo(boundVar: String): Unit
+
+  /**
+   * Pop the current call-local quantifier memo.
+   */
+  def popQuantMemo(): Unit
+
+  /**
+   * The top call-local quantifier memo, if a quantifier expansion is active.
+   */
+  def quantMemoTop: Option[
+      scala.collection.mutable.Map[at.forsyte.apalache.tla.lir.TlaEx, at.forsyte.apalache.tla.lir.TlaEx]]
+
+  /**
    * The storage that associates with every expression id a grade, see ExprGrade.
    *
    * @return

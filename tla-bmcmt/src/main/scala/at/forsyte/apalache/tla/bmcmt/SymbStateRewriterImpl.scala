@@ -119,6 +119,14 @@ class SymbStateRewriterImpl(
    */
   val exprCache = new ExprCache(exprGradeStore)
 
+  // DEBUG/instrumentation: call-local memo for sharing ground subexpressions across quantifier unrolling copies
+  private val quantBoundVarStack: scala.collection.mutable.Stack[String] =
+    scala.collection.mutable.Stack[String]()
+  private val quantMemoStack: scala.collection.mutable.Stack[scala.collection.mutable.Map[
+      at.forsyte.apalache.tla.lir.TlaEx, at.forsyte.apalache.tla.lir.TlaEx]] =
+    scala.collection.mutable
+      .Stack[scala.collection.mutable.Map[at.forsyte.apalache.tla.lir.TlaEx, at.forsyte.apalache.tla.lir.TlaEx]]()
+
   @transient
   protected lazy val substRule = new SubstRule
 
@@ -379,6 +387,107 @@ class SymbStateRewriterImpl(
    * @throws RewriterException
    *   if no rule applies
    */
+  override def pushQuantMemo(boundVar: String): Unit = {
+    quantBoundVarStack.push(boundVar)
+    quantMemoStack
+      .push(scala.collection.mutable.HashMap[at.forsyte.apalache.tla.lir.TlaEx, at.forsyte.apalache.tla.lir.TlaEx]())
+  }
+
+  override def popQuantMemo(): Unit = {
+    if (quantBoundVarStack.nonEmpty) quantBoundVarStack.pop()
+    if (quantMemoStack.nonEmpty) quantMemoStack.pop()
+  }
+
+  override def quantMemoTop: Option[
+      scala.collection.mutable.Map[at.forsyte.apalache.tla.lir.TlaEx, at.forsyte.apalache.tla.lir.TlaEx]] = {
+    if (quantMemoStack.nonEmpty) Some(quantMemoStack.top) else None
+  }
+
+  private def isDeterministicEx(ex: at.forsyte.apalache.tla.lir.TlaEx): Boolean = ex match {
+    case at.forsyte.apalache.tla.lir.OperEx(at.forsyte.apalache.tla.lir.oper.ApalacheOper.gen, _*)    => false
+    case at.forsyte.apalache.tla.lir.OperEx(at.forsyte.apalache.tla.lir.oper.ApalacheOper.guess, _*)  => false
+    case at.forsyte.apalache.tla.lir.OperEx(at.forsyte.apalache.tla.lir.oper.ApalacheOper.skolem, _*) => false
+    case at.forsyte.apalache.tla.lir.OperEx(at.forsyte.apalache.tla.lir.oper.ApalacheOper.expand, _*) => false
+    case at.forsyte.apalache.tla.lir.OperEx(op, _*) if op == at.forsyte.apalache.tla.lir.oper.TlaOper.chooseBounded =>
+      false
+    case at.forsyte.apalache.tla.lir.OperEx(op, _*) if op == at.forsyte.apalache.tla.lir.oper.TlaOper.chooseUnbounded =>
+      false
+    case at.forsyte.apalache.tla.lir.OperEx(_, args @ _*)      => args.forall(isDeterministicEx)
+    case at.forsyte.apalache.tla.lir.LetInEx(body, decls @ _*) =>
+      isDeterministicEx(body) && decls.forall(d => isDeterministicEx(d.body))
+    case _ => true
+  }
+
+  private def hasFreeOccurrenceEx(ex: at.forsyte.apalache.tla.lir.TlaEx, name: String): Boolean = {
+    def go(e: at.forsyte.apalache.tla.lir.TlaEx, bound: Set[String]): Boolean = e match {
+      case at.forsyte.apalache.tla.lir.NameEx(n) =>
+        n == name && !bound.contains(name)
+      case at.forsyte.apalache.tla.lir.OperEx(op, args @ _*) =>
+        // binders
+        op match {
+          case at.forsyte.apalache.tla.lir.oper.TlaBoolOper.forall |
+              at.forsyte.apalache.tla.lir.oper.TlaBoolOper.exists =>
+            args match {
+              case Seq(at.forsyte.apalache.tla.lir.NameEx(bv), _, body) =>
+                go(args(1), bound) || go(body, bound + bv) // bounding set not bound by bv
+              case _ => args.exists(a => go(a, bound))
+            }
+          case _ if op == at.forsyte.apalache.tla.lir.oper.TlaOper.chooseBounded =>
+            args match {
+              case Seq(at.forsyte.apalache.tla.lir.NameEx(bv), _, pred) =>
+                go(args(1), bound) || go(pred, bound + bv)
+              case _ => args.exists(a => go(a, bound))
+            }
+          case _ if op == at.forsyte.apalache.tla.lir.oper.TlaOper.chooseUnbounded =>
+            args match {
+              case Seq(at.forsyte.apalache.tla.lir.NameEx(bv), pred) =>
+                go(pred, bound + bv)
+              case _ => args.exists(a => go(a, bound))
+            }
+          case _ => args.exists(a => go(a, bound))
+        }
+      case at.forsyte.apalache.tla.lir.LetInEx(body, decls @ _*) =>
+        // decls bind their formal params; process decls in order, accumulating bound names
+        var b = bound
+        val declFree = decls.exists { d =>
+          val freeInBody = go(d.body, b)
+          b = b ++ d.formalParams.map(_.name)
+          freeInBody
+        }
+        declFree || go(body, b)
+      case _ => false
+    }
+    go(ex, Set.empty)
+  }
+
+  // Only compound SET/FUNCTION construction cells are safe to share across quantifier unrolling copies;
+  // boolean/predicate cells are context-sensitive and must be recomputed.
+  private def isCompoundSetOrFunCellType(ct: at.forsyte.apalache.tla.bmcmt.types.CellT): Boolean = {
+    ct.toTlaType1 match {
+      case at.forsyte.apalache.tla.lir.SetT1(_)    => true
+      case at.forsyte.apalache.tla.lir.FunT1(_, _) => true
+      case _                                       => false
+    }
+  }
+
+  private def isShareableResult(ns: SymbState): Boolean = {
+    try {
+      isCompoundSetOrFunCellType(ns.asCell.cellType)
+    } catch {
+      case _: Exception => false
+    }
+  }
+
+  private def isShareableCached(
+      cachedEx: at.forsyte.apalache.tla.lir.TlaEx,
+      arena: at.forsyte.apalache.tla.bmcmt.arena.PureArenaAdapter): Boolean = {
+    try {
+      isCompoundSetOrFunCellType(arena.findCellByNameEx(cachedEx).cellType)
+    } catch {
+      case _: Exception => false
+    }
+  }
+
   def rewriteUntilDone(state: SymbState): SymbState = {
     // the main reason for using a recursive function here instead of a loop is that it is easier to debug
     def doRecursive(ncalls: Int, st: SymbState): SymbState = {
@@ -407,8 +516,30 @@ class SymbStateRewriterImpl(
       }
     }
 
+    // DEBUG/instrumentation: call-local memo for sharing ground subexpressions across quantifier unrolling copies.
+    // Eligible only when a quantifier expansion is active, the expression is deterministic, and it has no free
+    // occurrence of the bound variable (so it evaluates identically in every copy).
+    val activeBvOpt: Option[String] = if (quantBoundVarStack.nonEmpty) Some(quantBoundVarStack.top) else None
+    val memoOpt: Option[
+        scala.collection.mutable.Map[at.forsyte.apalache.tla.lir.TlaEx, at.forsyte.apalache.tla.lir.TlaEx]] =
+      if (activeBvOpt.isDefined) quantMemoTop else None
+    val memoEligible: Boolean = memoOpt.isDefined && isDeterministicEx(state.ex) &&
+      activeBvOpt.exists(bv => !hasFreeOccurrenceEx(state.ex, bv))
+
+    // consult call-local memo first
+    if (memoEligible) {
+      memoOpt.get.get(state.ex) match {
+        case Some(cachedEx) if isShareableCached(cachedEx, state.arena) =>
+          solverContext.log(s"; Using memoized value ${cachedEx} for expression ${state.ex}")
+          return state.setRex(cachedEx)
+        case Some(_) => ()
+        case None    => ()
+      }
+    }
+
     // use cache or compute a new expression
-    exprCache.get(state.ex) match {
+    val cachedResult = exprCache.get(state.ex)
+    cachedResult match {
       case Some(eg: (TlaEx, ExprGrade.Value)) if eg._1.typeTag == state.ex.typeTag =>
         // In rare cases, the expression may be equal to a cache expression, but they may have different types.
         // For instance, {}: Set(Int) and {}: Set(Set(Int)) are syntactically the same but having different types.
@@ -426,6 +557,10 @@ class SymbStateRewriterImpl(
           _.onRewrite(state.ex, solverContext.metrics().delta(smtWatermark))
         }
         exprCache.put(state.ex, nextState.ex) // the grade is not important
+        // store in call-local memo if eligible (binding-independent and statically deterministic)
+        if (memoEligible && isShareableResult(nextState)) {
+          memoOpt.get.put(state.ex, nextState.ex)
+        }
         nextState
     }
   }

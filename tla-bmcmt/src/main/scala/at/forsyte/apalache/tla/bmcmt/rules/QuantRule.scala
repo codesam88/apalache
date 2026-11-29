@@ -19,8 +19,8 @@ import com.typesafe.scalalogging.LazyLogging
 class QuantRule(rewriter: SymbStateRewriter) extends RewritingRule with LazyLogging {
   private val pickRule = new CherryPick(rewriter)
 
-  override def isApplicable(symbState: SymbState): Boolean = {
-    symbState.ex match {
+  override def isApplicable(state: SymbState): Boolean = {
+    state.ex match {
       case OperEx(TlaBoolOper.exists, _, _, _)                                => true
       case OperEx(ApalacheOper.`skolem`, OperEx(TlaBoolOper.exists, _, _, _)) => true
       case OperEx(TlaBoolOper.forall, _, _, _)                                => true
@@ -130,46 +130,52 @@ class QuantRule(rewriter: SymbStateRewriter) extends RewritingRule with LazyLogg
 
       setState.setRex(constResult.toBuilder)
     } else {
-      def mkPair(elemCell: ArenaCell): (Binding, TlaEx) = {
-        val newBinding = Binding(setState.binding.toMap + (boundVar -> elemCell))
-        (newBinding, predEx)
-      }
-
-      // rewrite p[c_i/x] for every c_i \in boundingSet
-      val (predState: SymbState, predEsRaw: Seq[TlaEx]) =
-        rewriter.rewriteBoundSeqUntilDone(setState, setCells.map(mkPair))
-
-      val predEs: Seq[BuilderT] = predEsRaw.map(tla.unchecked)
-
-      val nonEmpty = tla.or(setCells.map(c => tla.selectInSet(c.toBuilder, set.toBuilder)): _*)
-      val empty = tla.and(setCells.map(c => tla.not(tla.selectInSet(c.toBuilder, set.toBuilder))): _*)
-
-      def elemWitnesses(elemAndPred: (ArenaCell, BuilderT)): BuilderT = {
-        tla.and(tla.selectInSet(elemAndPred._1.toBuilder, set.toBuilder), elemAndPred._2)
-      }
-
-      def elemSatisfies(elemAndPred: (ArenaCell, BuilderT)): BuilderT = {
-        tla.or(tla.not(tla.selectInSet(elemAndPred._1.toBuilder, set.toBuilder)), elemAndPred._2)
-      }
-
-      val finalState = predState.updateArena(_.appendCell(BoolT1))
-      val pred = finalState.arena.topCell
-      val iff =
-        if (isExists) {
-          // \E x \in S: p holds iff nonEmpty /\ \/_i (p[c_i/x] /\ c_i \in set)
-          val existsElem = tla.or(setCells.zip(predEs).map(elemWitnesses): _*)
-          tla.equiv(pred.toBuilder, tla.and(nonEmpty, existsElem))
-        } else {
-          // \A x \in S: p holds iff empty \/ /\_i (p[c_i/x] \/ ~c_i \in set)
-          val allElem = tla.and(setCells.zip(predEs).map(elemSatisfies): _*)
-          tla.equiv(pred.toBuilder, tla.or(empty, allElem))
+      rewriter.pushQuantMemo(boundVar)
+      try {
+        def mkPair(elemCell: ArenaCell): (Binding, TlaEx) = {
+          val newBinding = Binding(setState.binding.toMap + (boundVar -> elemCell))
+          (newBinding, predEx)
         }
 
-      rewriter.solverContext.assertGroundExpr(iff)
+        // rewrite p[c_i/x] for every c_i \in boundingSet
+        val (predState: SymbState, predEsRaw: Seq[TlaEx]) =
+          rewriter.rewriteBoundSeqUntilDone(setState, setCells.map(mkPair))
 
-      finalState
-        .setRex(pred.toBuilder)
-        .setBinding(Binding(predState.binding.toMap - boundVar)) // forget the binding to x, but not the other bindings!
+        val predEs: Seq[BuilderT] = predEsRaw.map(tla.unchecked)
+
+        val nonEmpty = tla.or(setCells.map(c => tla.selectInSet(c.toBuilder, set.toBuilder)): _*)
+        val empty = tla.and(setCells.map(c => tla.not(tla.selectInSet(c.toBuilder, set.toBuilder))): _*)
+
+        def elemWitnesses(elemAndPred: (ArenaCell, BuilderT)): BuilderT = {
+          tla.and(tla.selectInSet(elemAndPred._1.toBuilder, set.toBuilder), elemAndPred._2)
+        }
+
+        def elemSatisfies(elemAndPred: (ArenaCell, BuilderT)): BuilderT = {
+          tla.or(tla.not(tla.selectInSet(elemAndPred._1.toBuilder, set.toBuilder)), elemAndPred._2)
+        }
+
+        val finalState = predState.updateArena(_.appendCell(BoolT1))
+        val pred = finalState.arena.topCell
+        val iff =
+          if (isExists) {
+            // \E x \in S: p holds iff nonEmpty /\ \/_i (p[c_i/x] /\ c_i \in set)
+            val existsElem = tla.or(setCells.zip(predEs).map(elemWitnesses): _*)
+            tla.equiv(pred.toBuilder, tla.and(nonEmpty, existsElem))
+          } else {
+            // \A x \in S: p holds iff empty \/ /\_i (p[c_i/x] \/ ~c_i \in set)
+            val allElem = tla.and(setCells.zip(predEs).map(elemSatisfies): _*)
+            tla.equiv(pred.toBuilder, tla.or(empty, allElem))
+          }
+
+        rewriter.solverContext.assertGroundExpr(iff)
+
+        finalState
+          .setRex(pred.toBuilder)
+          .setBinding(
+              Binding(predState.binding.toMap - boundVar)) // forget the binding to x, but not the other bindings!
+      } finally {
+        rewriter.popQuantMemo()
+      }
     }
   }
 
