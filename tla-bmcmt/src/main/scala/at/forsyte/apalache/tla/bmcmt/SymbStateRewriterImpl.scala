@@ -122,10 +122,9 @@ class SymbStateRewriterImpl(
   // DEBUG/instrumentation: call-local memo for sharing ground subexpressions across quantifier unrolling copies
   private val quantBoundVarStack: scala.collection.mutable.Stack[String] =
     scala.collection.mutable.Stack[String]()
-  private val quantMemoStack: scala.collection.mutable.Stack[scala.collection.mutable.Map[
-      at.forsyte.apalache.tla.lir.TlaEx, at.forsyte.apalache.tla.lir.TlaEx]] =
-    scala.collection.mutable
-      .Stack[scala.collection.mutable.Map[at.forsyte.apalache.tla.lir.TlaEx, at.forsyte.apalache.tla.lir.TlaEx]]()
+  // (keyed by expression + type tag: structurally equal expressions may carry different inferred types)
+  private val quantMemoStack: scala.collection.mutable.Stack[scala.collection.mutable.Map[(TlaEx, TypeTag), TlaEx]] =
+    scala.collection.mutable.Stack[scala.collection.mutable.Map[(TlaEx, TypeTag), TlaEx]]()
 
   @transient
   protected lazy val substRule = new SubstRule
@@ -389,8 +388,7 @@ class SymbStateRewriterImpl(
    */
   override def pushQuantMemo(boundVar: String): Unit = {
     quantBoundVarStack.push(boundVar)
-    quantMemoStack
-      .push(scala.collection.mutable.HashMap[at.forsyte.apalache.tla.lir.TlaEx, at.forsyte.apalache.tla.lir.TlaEx]())
+    quantMemoStack.push(scala.collection.mutable.HashMap[(TlaEx, TypeTag), TlaEx]())
   }
 
   override def popQuantMemo(): Unit = {
@@ -398,8 +396,7 @@ class SymbStateRewriterImpl(
     if (quantMemoStack.nonEmpty) quantMemoStack.pop()
   }
 
-  override def quantMemoTop: Option[
-      scala.collection.mutable.Map[at.forsyte.apalache.tla.lir.TlaEx, at.forsyte.apalache.tla.lir.TlaEx]] = {
+  override def quantMemoTop: Option[scala.collection.mutable.Map[(TlaEx, TypeTag), TlaEx]] = {
     if (quantMemoStack.nonEmpty) Some(quantMemoStack.top) else None
   }
 
@@ -520,15 +517,14 @@ class SymbStateRewriterImpl(
     // Eligible only when a quantifier expansion is active, the expression is deterministic, and it has no free
     // occurrence of the bound variable (so it evaluates identically in every copy).
     val activeBvOpt: Option[String] = if (quantBoundVarStack.nonEmpty) Some(quantBoundVarStack.top) else None
-    val memoOpt: Option[
-        scala.collection.mutable.Map[at.forsyte.apalache.tla.lir.TlaEx, at.forsyte.apalache.tla.lir.TlaEx]] =
+    val memoOpt: Option[scala.collection.mutable.Map[(TlaEx, TypeTag), TlaEx]] =
       if (activeBvOpt.isDefined) quantMemoTop else None
     val memoEligible: Boolean = memoOpt.isDefined && isDeterministicEx(state.ex) &&
       activeBvOpt.exists(bv => !hasFreeOccurrenceEx(state.ex, bv))
 
-    // consult call-local memo first
+    // consult call-local memo first (key includes the type tag: equal expressions may differ in inferred type)
     if (memoEligible) {
-      memoOpt.get.get(state.ex) match {
+      memoOpt.get.get((state.ex, state.ex.typeTag)) match {
         case Some(cachedEx) if isShareableCached(cachedEx, state.arena) =>
           solverContext.log(s"; Using memoized value ${cachedEx} for expression ${state.ex}")
           return state.setRex(cachedEx)
@@ -559,7 +555,7 @@ class SymbStateRewriterImpl(
         exprCache.put(state.ex, nextState.ex) // the grade is not important
         // store in call-local memo if eligible (binding-independent and statically deterministic)
         if (memoEligible && isShareableResult(nextState)) {
-          memoOpt.get.put(state.ex, nextState.ex)
+          memoOpt.get.put((state.ex, state.ex.typeTag), nextState.ex)
         }
         nextState
     }

@@ -98,10 +98,12 @@ trait SymbStateRewriter extends StackableContext with MessageStorage with Recove
   def popQuantMemo(): Unit
 
   /**
-   * The top call-local quantifier memo, if a quantifier expansion is active.
+   * The top call-local quantifier memo, if a quantifier expansion is active. Keyed by (expression, type tag): like
+   * ExprCache, the memo must not conflate structurally equal expressions that carry different inferred types
+   * (case-class equality ignores the implicit type tag).
    */
-  def quantMemoTop: Option[
-      scala.collection.mutable.Map[at.forsyte.apalache.tla.lir.TlaEx, at.forsyte.apalache.tla.lir.TlaEx]]
+  def quantMemoTop: Option[scala.collection.mutable.Map[(at.forsyte.apalache.tla.lir.TlaEx, at.forsyte.apalache.tla.lir.TypeTag),
+      at.forsyte.apalache.tla.lir.TlaEx]]
 
   /**
    * The storage that associates with every expression id a grade, see ExprGrade.
