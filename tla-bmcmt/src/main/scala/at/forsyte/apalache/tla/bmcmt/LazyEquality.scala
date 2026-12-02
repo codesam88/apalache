@@ -314,7 +314,6 @@ class LazyEquality(rewriter: SymbStateRewriter)
       rewriter.solverContext.assertGroundExpr(tla.eql(pred.toBuilder, tla.and(leftElems.map(notIn): _*)))
       newState.setRex(pred.toBuilder)
     } else {
-      // SE-SUBSETEQ3
       var newState = cacheEqConstraints(state, leftElems.cross(rightElems)) // cache all the equalities
       def exists(lelem: ArenaCell) = {
 

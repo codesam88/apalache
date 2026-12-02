@@ -55,6 +55,10 @@ class SymbStateRewriterAuto(private var _solverContext: SolverContext, renaming:
 
   override def contextLevel: Int = impl.contextLevel
 
+  override def pushQuantMemo(boundVar: String): Unit = impl.pushQuantMemo(boundVar)
+  override def popQuantMemo(): Unit = impl.popQuantMemo()
+  override def quantMemoTop = impl.quantMemoTop
+
   override def lazyEq: LazyEquality = impl.lazyEq
 
   override def intValueCache: IntValueCache = impl.intValueCache
